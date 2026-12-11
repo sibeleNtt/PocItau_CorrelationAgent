@@ -382,6 +382,15 @@ def _correlate(state: InvestigationState) -> dict[str, Any]:
                 for evidence in item["snapshot"].get("evidence", {}).get("apm", [])
             ],
         },
+        "logs_collection_status": (
+            state["entity_results"][0]["snapshot"].get("logs", {})
+            .get("collection_error")
+        ),
+        "datadog_queries": [
+            query
+            for item in state["entity_results"]
+            for query in item["snapshot"].get("datadog_queries", [])
+        ],
     }
     correlation = correlate_degradation_with_gmud(
         state["gmud"], state["entities"], comparison, snapshot

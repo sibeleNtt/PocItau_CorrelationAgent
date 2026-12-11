@@ -10,7 +10,6 @@ import requests
 from dotenv import load_dotenv
 
 from ..logs.logger import logger
-from ..services.aws import get_secret
 from urllib.parse import quote
 
 
@@ -18,31 +17,11 @@ load_dotenv()
 
 DD_SITE = os.getenv("DD_SITE", "datadoghq.com")
 
-ENV = os.getenv("DD_ENV", "poc")
-# Serviço padrão das consultas genéricas (get_recent_logs/get_recent_spans).
-# "*" mantém a consulta válida quando não configurado.
-SERVICE = os.getenv("DD_SERVICE", "*")
-LOOKBACK_MINUTES = int(os.getenv("DD_LOOKBACK_MINUTES", "180"))
 LOG_LIMIT = int(os.getenv("DD_LOG_LIMIT", "100"))
 SPAN_LIMIT = int(os.getenv("DD_SPAN_LIMIT", "100"))
 REQUEST_TIMEOUT = int(os.getenv("DD_REQUEST_TIMEOUT", "30"))
 MAX_RATE_LIMIT_RETRIES = 5
 CA_BUNDLE = "/opt/ca_bundle.crt"
-
-CUSTOM_METRICS = [
-    "latency_ms",
-    "error"
-]
-
-
-def _build_env():
-    env = os.environ.copy()
-
-    env["DD_API_KEY"] = get_secret("datadog-dd-api-key")
-    env["DD_APP_KEY"] = get_secret("datadog-dd-application-key")
-
-    os.environ.update(env)
-
 
 def build_headers() -> dict[str, str]:
     return {
@@ -53,18 +32,8 @@ def build_headers() -> dict[str, str]:
     }
 
 
-def build_time_window() -> tuple[datetime, datetime]:
-    end = datetime.now(timezone.utc)
-    return end - timedelta(minutes=LOOKBACK_MINUTES), end
-
-
 def iso_utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def get_data_count(response: dict[str, Any]) -> int:
-    data = response.get("data", [])
-    return len(data) if isinstance(data, list) else 0
 
 
 def _headers_for_log(headers: Any) -> dict[str, str]:
@@ -158,19 +127,6 @@ def search_logs(
     return response.json()
 
 
-def get_recent_logs(
-    start: datetime,
-    end: datetime,
-) -> tuple[dict[str, Any], str]:
-    queries = [f"service:{SERVICE} env:{ENV}", f"service:{SERVICE}", "*"]
-    last_result: dict[str, Any] = {"data": []}
-    for query in queries:
-        last_result = search_logs(start, end, query)
-        if get_data_count(last_result) > 0:
-            return last_result, query
-    return last_result, queries[-1]
-
-
 def search_spans(
     start: datetime,
     end: datetime,
@@ -193,19 +149,6 @@ def search_spans(
 
     response.raise_for_status()
     return response.json()
-
-
-def get_recent_spans(
-    start: datetime,
-    end: datetime,
-) -> tuple[dict[str, Any], str]:
-    queries = [f"service:{SERVICE} env:{ENV}", f"service:{SERVICE}", "*"]
-    last_result: dict[str, Any] = {"data": []}
-    for query in queries:
-        last_result = search_spans(start, end, query)
-        if get_data_count(last_result) > 0:
-            return last_result, query
-    return last_result, queries[-1]
 
 
 def query_metrics(

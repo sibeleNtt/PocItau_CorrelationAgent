@@ -1,17 +1,18 @@
-import hashlib
+import logging
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlencode
+
 from collector import datadog_collector as dd
 from collector.datadog_query_builder import DatadogQueryBuilder
 
 
+logger = logging.getLogger(__name__)
+LOG_COLLECTION_DISABLED_MESSAGE = "coleta de logs desativada por tempo indeterminado"
+
+
 def iso_utc(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def snapshot_id(system: str, environment: str, sampled_at: datetime) -> str:
-    logical = f"{system}|{environment}|{iso_utc(sampled_at)}"
-    return "snapshot-" + hashlib.sha256(logical.encode()).hexdigest()[:32]
 
 
 def _metric_points_by_query(
@@ -117,85 +118,6 @@ def _apm_evidence(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def health_snapshot_from_telemetry_samples(
-    system: str,
-    environment: str,
-    samples: list[dict[str, Any]],
-    metric_names: list[str] | None = None,
-) -> dict[str, Any]:
-    """Reconstrói a saúde usando os recibos das amostras enviadas ao Datadog."""
-    if not samples:
-        raise ValueError("Nenhuma amostra de telemetria foi fornecida.")
-    metric_samples = [
-        item for item in samples
-        if not any(str(error).startswith("metrics:") for error in item.get("erros", []))
-    ]
-    if not metric_samples:
-        raise ValueError("Nenhuma amostra teve envio de métricas confirmado.")
-    latencies = [float(item["latency_ms"]) for item in metric_samples]
-    error_rates = [float(item["error_rate"]) for item in metric_samples]
-    failed = sum(bool(item.get("request_failed")) for item in metric_samples)
-    modeled_error_ratio = round(sum(error_rates) / len(error_rates), 6)
-    timestamps = [str(item["observed_at"]) for item in metric_samples]
-
-    def metric(values: list[float]) -> dict[str, Any]:
-        return {
-            "available": True,
-            "count": len(values),
-            "avg": round(sum(values) / len(values), 6),
-            "min": round(min(values), 6),
-            "max": round(max(values), 6),
-            "latest": round(values[-1], 6),
-        }
-
-    names = metric_names or [
-        f"{system}.latency_ms",
-        f"{system}.error_rate",
-        f"{system}.request",
-        f"{system}.error",
-        f"{system}.change_marker",
-    ]
-    metrics = {}
-    for name in names:
-        if name.endswith(".latency_ms"):
-            metrics[name] = metric(latencies)
-        elif name.endswith(".error_rate"):
-            metrics[name] = metric(error_rates)
-        elif name.endswith(".request"):
-            metrics[name] = metric([1.0] * len(metric_samples))
-        elif name.endswith(".error"):
-            metrics[name] = metric([
-                1.0 if item.get("request_failed") else 0.0
-                for item in metric_samples
-            ])
-        elif name.endswith(".change_marker"):
-            metrics[name] = metric([
-                1.0 if item.get("change_event") else 0.0
-                for item in metric_samples
-            ])
-
-    return {
-        "system": system,
-        "environment": environment,
-        "sampled_at": timestamps[-1],
-        "window": {"from": timestamps[0], "to": timestamps[-1]},
-        "snapshot_source": "datadog_ingestion_receipts",
-        "metrics": metrics,
-        "logs": {
-            "total": len(metric_samples),
-            "errors": failed,
-            "error_ratio": modeled_error_ratio,
-            "collection_error": None,
-        },
-        "apm": {
-            "spans": len(metric_samples),
-            "errors": failed,
-            "error_ratio": modeled_error_ratio,
-            "collection_error": None,
-        },
-    }
-
-
 def _target_matches(
     item: dict[str, Any],
     target: dict[str, Any],
@@ -229,6 +151,27 @@ def _pagination_warning(response: dict[str, Any], source: str) -> str | None:
     return None
 
 
+def _datadog_query_url(signal: str, query: str) -> str:
+    site = getattr(dd, "DD_SITE", "datadoghq.com")
+    if signal == "apm":
+        path = "/apm/traces"
+        params = {"query": query}
+    elif signal == "metrics":
+        aggregation, separator, metric_and_scope = query.partition(":")
+        metric, scope_separator, scope = metric_and_scope.partition("{")
+        if not separator or not scope_separator or not scope.endswith("}"):
+            raise ValueError(f"Consulta de métrica Datadog inválida: {query!r}")
+        path = "/metric/explorer"
+        params = {
+            "exp_metric": metric,
+            "exp_agg": aggregation,
+            "exp_scope": scope[:-1],
+        }
+    else:
+        raise ValueError(f"Sinal Datadog não suportado: {signal!r}")
+    return f"https://app.{site}{path}?{urlencode(params)}"
+
+
 def collect_health_snapshots(
     targets: list[dict[str, Any]],
     environment: str,
@@ -239,20 +182,16 @@ def collect_health_snapshots(
     if not targets:
         return {}
     query_builder = DatadogQueryBuilder(targets, environment)
-    try:
-        log_response = dd.search_logs(
-            window_start, window_end, query_builder.build_logs_query()
-        )
-        logs = dd.normalize_logs(
-            log_response
-        )
-        logs_error = _pagination_warning(log_response, "logs")
-    except Exception as exc:
-        logs = []
-        logs_error = str(exc)
+    logger.warning(LOG_COLLECTION_DISABLED_MESSAGE)
+    # log_response = dd.search_logs(
+    #     window_start, window_end, query_builder.build_logs_query()
+    # )
+    logs: list[dict[str, Any]] = []
+    logs_error = LOG_COLLECTION_DISABLED_MESSAGE
+    spans_query = query_builder.build_spans_query()
     try:
         span_response = dd.search_spans(
-            window_start, window_end, query_builder.build_spans_query()
+            window_start, window_end, spans_query
         )
         spans = dd.normalize_spans(
             span_response
@@ -282,11 +221,27 @@ def collect_health_snapshots(
                 values = points_by_query[query_index]
                 target_key = metric_query["target_key"]
                 name = metric_query["metric_name"]
+                if name.endswith(".error_rate"):
+                    values = [value * 100 for value in values]
                 metrics_by_target[target_key][name] = {
                     "available": bool(values),
                     "count": len(values),
+                    "p95": (
+                        {
+                            "avg": round(sum(values) / len(values), 6),
+                            "min": round(min(values), 6),
+                            "max": round(max(values), 6),
+                            "latest": round(values[-1], 6),
+                        }
+                        if metric_query["aggregation"] == "p95" and values
+                        else None
+                    ),
                     "avg": (
-                        round(sum(values) / len(values), 6) if values else None
+                        (
+                            round(sum(values) / len(values), 6)
+                            if metric_query["aggregation"] != "p95" and values
+                            else None
+                        )
                     ),
                     "min": round(min(values), 6) if values else None,
                     "max": round(max(values), 6) if values else None,
@@ -298,6 +253,20 @@ def collect_health_snapshots(
         key = str(target["key"])
         system_logs = [item for item in logs if _target_matches(item, target)]
         system_spans = [item for item in spans if _target_matches(item, target)]
+        target_queries = [
+            {
+                "signal": "metrics",
+                "query": metric_query["query"],
+                "url": _datadog_query_url("metrics", metric_query["query"]),
+            }
+            for metric_query in metric_queries
+            if metric_query["target_key"] == key
+        ]
+        target_queries.append({
+            "signal": "apm",
+            "query": spans_query,
+            "url": _datadog_query_url("apm", spans_query),
+        })
         log_errors = sum(
             str(item.get("status") or "").lower() == "error"
             or _http_status(item.get("http_status")) >= 500
@@ -321,7 +290,7 @@ def collect_health_snapshots(
                 "total": len(system_logs),
                 "errors": log_errors,
                 "error_ratio": (
-                    round(log_errors / len(system_logs), 6)
+                    round(log_errors / len(system_logs) * 100, 2)
                     if system_logs else None
                 ),
                 "collection_error": logs_error,
@@ -330,7 +299,7 @@ def collect_health_snapshots(
                 "spans": len(system_spans),
                 "errors": span_errors,
                 "error_ratio": (
-                    round(span_errors / len(system_spans), 6)
+                    round(span_errors / len(system_spans) * 100, 2)
                     if system_spans else None
                 ),
                 "collection_error": spans_error,
@@ -339,27 +308,6 @@ def collect_health_snapshots(
                 "logs": _log_evidence(system_logs),
                 "apm": _apm_evidence(system_spans),
             },
+            "datadog_queries": target_queries,
         }
     return snapshots
-
-
-def collect_health_snapshot(
-    system: str,
-    environment: str,
-    window_start: datetime,
-    window_end: datetime,
-    telemetry_query: str | None = None,
-    metric_filter: str | None = None,
-    metric_names: list[str] | None = None,
-) -> dict[str, Any]:
-    """Compatibilidade para coleta individual de uma entidade."""
-    target = {
-        "key": system,
-        "name": system,
-        "telemetry_query": telemetry_query,
-        "metric_filter": metric_filter,
-        "metric_names": metric_names or [],
-    }
-    return collect_health_snapshots(
-        [target], environment, window_start, window_end
-    )[system]

@@ -3,7 +3,13 @@ from typing import Any
 
 
 LATENCY_DELTA_PERCENT = float(os.getenv("DEGRADATION_LATENCY_PERCENT", "50"))
-ERROR_RATE_DELTA_ABSOLUTE = float(os.getenv("DEGRADATION_ERROR_RATE_DELTA", "0.03"))
+LATENCY_P95_MIN_MS = 500
+APM_MIN_SPANS_EXCLUSIVE = 100
+APM_ERROR_RATIO_DELTA_MIN_PERCENTAGE_POINTS = 10
+LOGS_ERROR_RATIO_DELTA_MIN_PERCENT = 10
+ERROR_RATE_DELTA_PERCENTAGE_POINTS = (
+    float(os.getenv("DEGRADATION_ERROR_RATE_DELTA", "0.03")) * 100
+)
 
 
 def _delta_percent(before: Any, current: Any) -> float | None:
@@ -24,14 +30,48 @@ def compare_snapshot(
     observable_sources = []
     for name, base_metric in baseline.get("metrics", {}).items():
         current_metric = current.get("metrics", {}).get(name, {})
-        before = base_metric.get("avg")
-        after = current_metric.get("avg")
+        is_latency_metric = "latency" in name
+        before = (
+            (base_metric.get("p95") or {}).get("avg")
+            if is_latency_metric
+            else base_metric.get("avg")
+        )
+        after = (
+            (current_metric.get("p95") or {}).get("avg")
+            if is_latency_metric
+            else current_metric.get("avg")
+        )
         delta = _delta_percent(before, after)
-        changes[name] = {"baseline": before, "current": after, "delta_percent": delta}
+        changes[name] = {
+            "baseline": before,
+            "current": after,
+            "delta_percent": delta,
+        }
+        if "error_rate" in name:
+            changes[name]["delta_percentage_points"] = (
+                round(after - before, 2)
+                if isinstance(before, (int, float))
+                and isinstance(after, (int, float))
+                else None
+            )
         if delta is None:
             continue
         observable_sources.append(name)
-        is_latency = "latency" in name and delta >= LATENCY_DELTA_PERCENT
+        is_latency = (
+            is_latency_metric
+            and isinstance(after, (int, float))
+            and after >= LATENCY_P95_MIN_MS
+            and delta >= LATENCY_DELTA_PERCENT
+        )
+        if is_latency_metric:
+            changes[name]["p95_minimum_ms"] = LATENCY_P95_MIN_MS
+            changes[name]["p95_threshold_met"] = (
+                isinstance(after, (int, float))
+                and after >= LATENCY_P95_MIN_MS
+            )
+            changes[name]["delta_percent_threshold_met"] = (
+                delta is not None and delta >= LATENCY_DELTA_PERCENT
+            )
         error_delta = (
             after - before
             if "error_rate" in name
@@ -39,7 +79,10 @@ def compare_snapshot(
             and isinstance(after, (int, float))
             else 0
         )
-        is_error = "error_rate" in name and error_delta >= ERROR_RATE_DELTA_ABSOLUTE
+        is_error = (
+            "error_rate" in name
+            and error_delta >= ERROR_RATE_DELTA_PERCENTAGE_POINTS
+        )
         if is_latency or is_error:
             affected.append(name)
             score = max(score, abs(delta))
@@ -48,17 +91,56 @@ def compare_snapshot(
         before = baseline.get(source, {}).get("error_ratio")
         after = current.get(source, {}).get("error_ratio")
         delta = None
-        if isinstance(before, (int, float)) and isinstance(after, (int, float)):
-            observable_sources.append(f"{source}.error_ratio")
-            delta = round(after - before, 6)
-            if delta >= ERROR_RATE_DELTA_ABSOLUTE:
-                affected.append(f"{source}.error_ratio")
-                score = max(score, delta * 100)
-        changes[f"{source}.error_ratio"] = {
+        change = {
             "baseline": before,
             "current": after,
-            "delta_absolute": delta,
+            "delta_percentage_points": None,
         }
+        if isinstance(before, (int, float)) and isinstance(after, (int, float)):
+            observable_sources.append(f"{source}.error_ratio")
+            raw_delta = after - before
+            delta = round(raw_delta, 2)
+            if source == "logs":
+                relative_delta = _delta_percent(before, after)
+                relative_delta_met = (
+                    before != 0
+                    and (raw_delta / abs(before)) * 100
+                    >= LOGS_ERROR_RATIO_DELTA_MIN_PERCENT
+                )
+                change.update({
+                    "relative_delta_percent": relative_delta,
+                    "minimum_relative_delta_percent": (
+                        LOGS_ERROR_RATIO_DELTA_MIN_PERCENT
+                    ),
+                    "relative_delta_threshold_met": relative_delta_met,
+                })
+                is_degraded = relative_delta_met
+            else:
+                span_count = current.get("apm", {}).get("spans")
+                enough_spans = (
+                    isinstance(span_count, int)
+                    and not isinstance(span_count, bool)
+                    and span_count > APM_MIN_SPANS_EXCLUSIVE
+                )
+                enough_error_ratio_delta = (
+                    raw_delta
+                    >= APM_ERROR_RATIO_DELTA_MIN_PERCENTAGE_POINTS
+                )
+                change.update({
+                    "current_spans": span_count,
+                    "minimum_spans_exclusive": APM_MIN_SPANS_EXCLUSIVE,
+                    "minimum_delta_percentage_points": (
+                        APM_ERROR_RATIO_DELTA_MIN_PERCENTAGE_POINTS
+                    ),
+                    "spans_threshold_met": enough_spans,
+                    "delta_threshold_met": enough_error_ratio_delta,
+                })
+                is_degraded = enough_spans and enough_error_ratio_delta
+            if is_degraded:
+                affected.append(f"{source}.error_ratio")
+                score = max(score, delta)
+        change["delta_percentage_points"] = delta
+        changes[f"{source}.error_ratio"] = change
     return {
         "data_available": bool(observable_sources),
         "observable_sources": sorted(set(observable_sources)),

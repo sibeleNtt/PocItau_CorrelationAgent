@@ -239,15 +239,6 @@ def processar_arquivo(
     }
 
 
-def salvar_resultado(payload: dict[str, Any]) -> Path:
-    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_FILE.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    return OUTPUT_FILE
-
-
 def _argumentos() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Extrai entidades de uma GMUD ou lote de GMUDs."

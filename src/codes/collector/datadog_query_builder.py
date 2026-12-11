@@ -30,7 +30,10 @@ class DatadogQueryBuilder:
                 )
             )
             for metric_name in target.get("metric_names") or []:
-                query = f"avg:{metric_name}{{{metric_filter}}}"
+                aggregation = (
+                    "p95" if str(metric_name).endswith(".latency_ms") else "avg"
+                )
+                query = f"{aggregation}:{metric_name}{{{metric_filter}}}"
                 identity = (target_key, str(metric_name), query)
                 if identity in seen:
                     continue
@@ -40,6 +43,7 @@ class DatadogQueryBuilder:
                     "target_key": target_key,
                     "target_name": str(target.get("name") or ""),
                     "metric_name": str(metric_name),
+                    "aggregation": aggregation,
                     "query": query,
                 })
         return queries
